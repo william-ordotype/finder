@@ -1045,13 +1045,18 @@ function displayResults(results, input, fromSuggest) {
         const scrollContainer = searchResult.querySelector('.search-result-tabs, .search-result_tabs');
         const scrollContent = searchResult.querySelector('.srt-menu, .search-result_tabs-menu');
 
+        // Défilement au survol : utile seulement quand la rangée des filtres déborde du cadre.
+        // Sans débordement, (contenu - cadre) est négatif et la rangée suivait la souris vers la droite.
         scrollContent.addEventListener('mousemove', (e) => {
             const containerWidth = scrollContainer.offsetWidth;
-            const contentWidth = scrollContent.scrollWidth;
+            const overflow = scrollContent.scrollWidth - containerWidth;
+            if (!(containerWidth > 0) || overflow <= 0) {
+                scrollContent.style.transform = '';
+                return;
+            }
             const mouseX = e.clientX - scrollContainer.getBoundingClientRect().left;
-            const scrollPercentage = mouseX / containerWidth;
-            const scrollPosition = (contentWidth - containerWidth) * scrollPercentage;
-            scrollContent.style.transform = `translateX(${-scrollPosition}px)`;
+            const scrollPercentage = Math.min(1, Math.max(0, mouseX / containerWidth));
+            scrollContent.style.transform = `translateX(${-overflow * scrollPercentage}px)`;
         });
     }
     searchResultInner = searchResult.querySelector(`div[data-w-tab="Tab 1"] div.search-result-body, div[data-w-tab="Tab 1"] div.search-result_body`)
