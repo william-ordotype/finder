@@ -229,6 +229,15 @@ var PINNED_FIRST = {
   "hyperthr": "hyperthyroidie",           // 23 / 0 (HTA et grossesse)
   "souk": "syndrome-des-ovaires-polykystiques",  // 30 / 1, correction automatique de « sopk »
   "abce": "abces-superficiel",            // 138 / 83 (Abcès dentaire), comme « abces »
+  // 07/12 : débuts de mot dont la 1re fiche n'est pas celle que cliquent les médecins, avec ou
+  // sans accent (la clé est sans accent, elle couvre « règle », « vésicule »...).
+  "regl": "menorragies-metrorragies", "regle": "menorragies-metrorragies",
+  "antide": "episode-depressif-caracterise",
+  "vesi": "lithiase-biliaire", "vesic": "lithiase-biliaire", "vesicu": "lithiase-biliaire",
+  "vesicul": "lithiase-biliaire", "vesicule": "lithiase-biliaire",
+  "prelevement": "mycose-vaginale",
+  "calcemie": "hypocalcemie",
+  "ther": "therapies-ciblees",
 };
 
 // Handle click outside of search results
@@ -741,12 +750,16 @@ function getItemWithExpiration(key) {
 // Inchangé : flou 0 sur Boost et le corps (bruit « genou » -> Ménopause), prefix_length 1 sur le
 // flou de Name / Alias (« otalgie » -> Gonalgie), filtre Filtres, suggestions sur le slug, tri.
 function buildSearchBody(query, filter, page) {
+  // Boost et le texte clinique n'ont pas de forme sans accent dans l'index : ils reçoivent le
+  // texte tapé. Les autres champs et les suggestions reçoivent le texte sans accents.
+  var typed = query;
+  query = foldForSearch(query);
   var nameFuzziness = query.length >= 5 ? 2 : query.length >= 4 ? "AUTO" : 0;
 
-  function prefixClauses(field, edgeField, boost) {
+  function prefixClauses(field, edgeField, boost, text) {
     var edge = {}, phrase = {};
-    edge[edgeField] = { query: query, operator: "AND", boost: boost };
-    phrase[field] = { query: query, slop: 0, max_expansions: 20, boost: boost };
+    edge[edgeField] = { query: text || query, operator: "AND", boost: boost };
+    phrase[field] = { query: text || query, slop: 0, max_expansions: 20, boost: boost };
     return [{ match: edge }, { match_phrase_prefix: phrase }];
   }
 
@@ -755,12 +768,12 @@ function buildSearchBody(query, filter, page) {
     .concat([{ match: { Name: { query: query, operator: "AND", fuzziness: nameFuzziness, prefix_length: 1, boost: 3 } } }])
     .concat(prefixClauses("Alias", "Alias.ledge", 1.5))
     .concat([{ match: { Alias: { query: query, operator: "OR", fuzziness: nameFuzziness, prefix_length: 1 } } }])
-    .concat(prefixClauses("Boost", "Boost.sedge", 5))
+    .concat(prefixClauses("Boost", "Boost.sedge", 5, typed))
     .concat([
-      { match: { Boost: { query: query, operator: "OR", fuzziness: 0, boost: 4 } } },
+      { match: { Boost: { query: typed, operator: "OR", fuzziness: 0, boost: 4 } } },
       { match: { "Ordonnances médicales": { query: query, operator: "AND", fuzziness: 0, boost: 0.5 } } },
       { match: { "Conseils patient": { query: query, operator: "AND", fuzziness: 0, boost: 0.5 } } },
-      { match: { "Informations cliniques - HTML": { query: query, operator: "AND", fuzziness: 0, boost: 0.3 } } },
+      { match: { "Informations cliniques - HTML": { query: typed, operator: "AND", fuzziness: 0, boost: 0.3 } } },
     ]);
 
   return {
@@ -800,6 +813,20 @@ function buildSearchBody(query, filter, page) {
       { "Conseils patient": { order: "desc", missing: "_last" } },
     ],
   };
+}
+
+// Texte sans accents (« névralgies » -> « nevralgies », œ -> oe, ’ -> ') pour les champs qui
+// gardent la forme sans accent de chaque mot (Name, Alias, ordonnances, conseils) et pour les
+// suggestions sur le slug. Une requête accentuée y donnait deux mots à la même position : le
+// flou était abandonné et des clauses de champs différents étaient fusionnées. Le texte affiché
+// et celui du journal des recherches ne passent pas par ici.
+function foldForSearch(q) {
+  return String(q)
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .replace(/\u0153/g, "oe").replace(/\u0152/g, "OE")
+    .replace(/\u00e6/g, "ae").replace(/\u00c6/g, "AE")
+    .replace(/[\u2018\u2019]/g, "'");
 }
 // ---- fin du corps de la requête ----
 
