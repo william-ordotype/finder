@@ -233,6 +233,11 @@ var PINNED_FIRST = {
   "prelevement": "mycose-vaginale",
   "calcemie": "hypocalcemie",
   "ther": "therapies-ciblees",
+  // 08/12 : le texte clinique est cherché sans accents ; sur ces recherches, la fiche que
+  // cliquent les médecins passait 2e.
+  "econazole": "candidose",
+  "venlafaxine": "episode-depressif-caracterise",
+  "acide f": "carence-en-vitamine-b9",
 };
 
 // Handle click outside of search results
@@ -745,8 +750,9 @@ function getItemWithExpiration(key) {
 // Inchangé : flou 0 sur Boost et le corps (bruit « genou » -> Ménopause), prefix_length 1 sur le
 // flou de Name / Alias (« otalgie » -> Gonalgie), filtre Filtres, suggestions sur le slug, tri.
 function buildSearchBody(query, filter, page) {
-  // Boost et le texte clinique n'ont pas de forme sans accent dans l'index : ils reçoivent le
-  // texte tapé. Les autres champs et les suggestions reçoivent le texte sans accents.
+  // Boost n'a pas de forme sans accent dans l'index : il reçoit le texte tapé. Le texte clinique
+  // est cherché dans son sous-champ .fold (balises, codes HTML et accents retirés à l'indexation).
+  // Les autres champs, .fold et les suggestions reçoivent le texte sans accents.
   var typed = query;
   query = foldForSearch(query);
   var nameFuzziness = query.length >= 5 ? 2 : query.length >= 4 ? "AUTO" : 0;
@@ -768,7 +774,7 @@ function buildSearchBody(query, filter, page) {
       { match: { Boost: { query: typed, operator: "OR", fuzziness: 0, boost: 4 } } },
       { match: { "Ordonnances médicales": { query: query, operator: "AND", fuzziness: 0, boost: 0.5 } } },
       { match: { "Conseils patient": { query: query, operator: "AND", fuzziness: 0, boost: 0.5 } } },
-      { match: { "Informations cliniques - HTML": { query: typed, operator: "AND", fuzziness: 0, boost: 0.3 } } },
+      { match: { "Informations cliniques - HTML.fold": { query: query, operator: "AND", fuzziness: 0, boost: 0.3 } } },
     ]);
 
   return {
