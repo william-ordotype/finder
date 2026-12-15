@@ -498,13 +498,33 @@ async function inputEvent(input, e) {
   if (seq !== searchSeq) return false;
 
   if (results.length === 0) {
-    displayEmptyDropdown(input, query, failed);
+    if (isBlockedQuery(query)) displayEmptyDropdown(input, query, failed);
+    else scheduleEmptyDropdown(input, query, failed, seq);
     return true;
   }
 
   handleSendResultsToGA(input.id, query, results.length);
   displayResults(results, input, fromSuggest);
   return true;
+}
+
+// Au milieu d'un mot, une réponse vide ne dit rien de la suite (« fibrill » ne donne rien,
+// « fibrillation » donne des fiches) : le message attend une pause dans la frappe. Les
+// flèches et Entrée l'affichent tout de suite, voir keyDownEvent.
+var EMPTY_MESSAGE_DELAY = 600;
+var showPendingEmpty = null;
+function scheduleEmptyDropdown(input, query, failed, seq) {
+  const open = document.getElementById("search-results");
+  const show = function () {
+    if (showPendingEmpty !== show) return;
+    showPendingEmpty = null;
+    if (seq !== searchSeq || input.value.trim() !== query) return;
+    // Liste fermée pendant l'attente : ne pas la rouvrir.
+    if (document.getElementById("search-results") !== open) return;
+    displayEmptyDropdown(input, query, failed);
+  };
+  showPendingEmpty = show;
+  setTimeout(show, EMPTY_MESSAGE_DELAY);
 }
 
 // Seule la réponse à jour remplace les fiches du préfixe. Garder les onglets
@@ -654,6 +674,8 @@ if (searchBtn) {
 // onglets de filtre. L'ancien départ « currentFocus = 3 » sautait en dur les 4 onglets
 // d'aujourd'hui : un onglet ajouté dans le Designer décalait toute la navigation.
 function keyDownEvent(e) {
+  // Réponse vide en attente d'affichage : retirer les anciennes fiches avant toute sélection.
+  if (showPendingEmpty && (e.keyCode == 40 || e.keyCode == 38 || e.keyCode == 13)) showPendingEmpty();
   var box = document.getElementById("search-results") || (typeof activeTab !== 'undefined' && document.querySelector(`div[data-w-tab="${activeTab}"] div.search-result-body, div[data-w-tab="${activeTab}"] div.search-result_body`));
   var x = box ? box.querySelectorAll("a.search-result") : null;
   if (e.keyCode == 40) {

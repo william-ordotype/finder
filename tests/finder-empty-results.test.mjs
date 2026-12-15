@@ -11,7 +11,7 @@ const hit = { _source: { Name: 'Toux', Slug: 'toux' } };
 // Un menu déjà ouvert sur un préfixe, avec ses onglets et une fiche cliquable.
 // Seuls le DOM, le transport et la journalisation sont simulés.
 function finder() {
-  const calls = [], logs = [], onFocus = [];
+  const calls = [], logs = [], onFocus = [], timers = [];
   const location = new URL('https://example.test/');
   const input = {
     id: 'search-bar-main', value: 'pe',
@@ -45,6 +45,7 @@ function finder() {
     querySelector: sel => sel === '#search-results' ? menu : null,
   };
   const api = {
+    setTimeout: fn => timers.push(fn),
     document: doc, window: { location, innerWidth: 1200, addEventListener() {}, matchMedia: () => ({ matches: true }) },
     async fetch(_url, { body }) {
       calls.push(JSON.parse(body).suggest.med_suggest.prefix);
@@ -63,6 +64,8 @@ function finder() {
     get menu() { return menu; },
     get links() { return menu.querySelectorAll('a.search-result'); },
     get message() { return menu.querySelector('#filter') ? body.textContent : menu.textContent; },
+    pause: () => timers.splice(0).forEach(fn => fn()),
+    close: () => menu.remove(),
     focus: () => Promise.all(onFocus.map(fn => fn({ target: input }))),
     key: keyCode => api.keyDownEvent({ keyCode, currentTarget: input, preventDefault() {} }),
   };
@@ -71,6 +74,7 @@ function finder() {
 test('zéro résultat retire les anciennes fiches, conserve les filtres et sécurise Entrée', async () => {
   const f = finder();
   await f.type('pemphigus');
+  f.pause();
   assert.equal(f.links.length, 0);
   assert.ok(f.menu.querySelector('#filter'));
   assert.match(f.message, /Pas de résultats.*pemphigus/);
@@ -121,6 +125,7 @@ test('une panne retire les anciens liens sans compter une recherche sans résult
   f.input.value = 'pemphigus';
   f.api.reply = { ok: false, status: 503 };
   await f.api.inputEvent(f.input, {});
+  f.pause();
   assert.equal(f.links.length, 0);
   assert.match(f.message, /indisponible/i);
   assert.deepEqual(f.logs, []);
@@ -134,6 +139,8 @@ test('la liste reste visible pendant la frappe et accepte une nouvelle recherche
   assert.equal(f.links.length, 1);
   finish(empty);
   await pending;
+  assert.equal(f.links.length, 1);
+  f.pause();
   assert.equal(f.links.length, 0);
   await f.type('toux', { hits: { hits: [hit] } });
   assert.equal(f.links.length, 1);
@@ -162,4 +169,32 @@ test('le focus sur un champ vide ne lance aucune recherche', async () => {
   await f.focus();
   assert.deepEqual(f.calls, []);
   assert.equal(f.api.document.head.children[0].rel, 'preconnect');
+});
+
+test('une réponse vide au milieu d’un mot n’affiche aucun message si la frappe continue', async () => {
+  const f = finder();
+  await f.type('fibrill');
+  await f.type('fibrilla');
+  assert.equal(f.links.length, 1);
+  await f.type('fibrillation', { hits: { hits: [hit] } });
+  f.pause();
+  assert.equal(f.links.length, 1);
+  assert.equal(f.links[0].href, 'https://example.test/pathologies/toux');
+});
+
+test('flèche bas puis Entrée avant la pause ne sélectionnent pas une ancienne fiche', async () => {
+  const f = finder();
+  await f.type('pemphigus');
+  f.key(40);
+  assert.equal(f.links.length, 0);
+  f.key(13);
+  assert.equal(f.location.pathname, '/search-result');
+});
+
+test('une liste fermée pendant l’attente ne se rouvre pas', async () => {
+  const f = finder();
+  await f.type('pemphigus');
+  f.close();
+  f.pause();
+  assert.equal(f.menu, null);
 });
