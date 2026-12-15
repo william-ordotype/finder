@@ -443,7 +443,7 @@ async function clickEvent(activeFilter) {
   let query = searchBar.value.trim();
   var seq = ++searchSeq;
 
-  const { results, fromSuggest } = await search(query, activeFilter);
+  const { results, fromSuggest, failed } = await search(query, activeFilter);
   // Dépassée par une recherche plus récente, ou par une frappe encore dans son délai.
   if (seq !== searchSeq || searchBar.value.trim() !== query) return;
 
@@ -452,20 +452,7 @@ async function clickEvent(activeFilter) {
   if (!searchResults) return;
 
   if (results.length === 0) {
-    let searchResultInner =
-      searchResults.querySelector(`div[data-w-tab="Tab 1"] div.search-result-body, div[data-w-tab="Tab 1"] div.search-result_body`);
-
-    // textContent, jamais innerHTML : la requête est du texte tapé, pas du HTML.
-    if (searchResultInner) {
-      searchResultInner.textContent = "";
-      var msg = document.createElement("div");
-      msg.textContent = `Pas de résultats pour "${query}", dans ce module.`;
-      // Téléphone, champ principal : la liste n'a pas de marge intérieure, le texte
-      // s'aligne sur celui des lignes. Lignes du Designer : même retrait qu'elles.
-      if (mainFieldFrame(searchBar) || searchRowModel()) msg.style.padding = "12px";
-      searchResultInner.appendChild(msg);
-    }
-
+    displayEmptyDropdown(searchBar, query, failed);
     return true;
   }
 
@@ -489,40 +476,50 @@ async function inputEvent(input, e) {
 
   let results = [];
   let fromSuggest = false;
+  let failed = false;
   var seq = ++searchSeq;
 
   try {
     const r = await search(query, activeFilter);
     results = r.results || [];
     fromSuggest = !!r.fromSuggest;
+    failed = !!r.failed;
   } catch (err) {
+    failed = true;
     console.error("search() failed:", err);
   }
 
-  // Une frappe plus récente a relancé une recherche : cette réponse est dépassée.
   if (input.value.trim() !== query) return false;
-  if (seq !== searchSeq) {
-    // Même texte, mais un onglet de filtre ou le focus a relancé la recherche : on ne
-    // repeint pas (elle affichera sa réponse), la requête tapée reste comptée.
-    if (inputType !== "deleteContentBackward" && query.length > 3) scheduleQueryLog(query, results.length > 0);
-    return false;
+  // Même texte relancé au focus ou par un filtre : compter la frappe une seule fois
+  // avant le rendu, sans assimiler une panne à une recherche sans résultat.
+  if (!failed && inputType !== "deleteContentBackward" && query.length > 3) {
+    scheduleQueryLog(query, results.length > 0);
+  }
+  if (seq !== searchSeq) return false;
+
+  if (results.length === 0) {
+    displayEmptyDropdown(input, query, failed);
+    return true;
   }
 
-  // No results path
-  var isBlocked = isBlockedQuery(query);
-  if (results.length === 0) {
-    const existing = document.getElementById("search-results");
+  handleSendResultsToGA(input.id, query, results.length);
+  displayResults(results, input, fromSuggest);
+  return true;
+}
 
-    // If previous results are displayed, keep them visible (better UX than "no results")
-    // EXCEPT when the query is explicitly blocked (no matching fiche exists)
-    if (!isBlocked && existing && existing.querySelector('#filter')) {
-      if (inputType !== "deleteContentBackward" && query.length > 3) {
-        scheduleQueryLog(query, false);
-      }
-      return true;
-    }
-
-    // No previous results — show "no results" message
+// Seule la réponse à jour remplace les fiches du préfixe. Garder les onglets
+// permet de changer de module, sans laisser de lien sélectionnable avec Entrée.
+function displayEmptyDropdown(input, query, failed) {
+  currentFocus = -1;
+  const existing = document.getElementById("search-results");
+  const message = failed
+    ? "Recherche indisponible. Réessayez dans un instant."
+    : `Pas de résultats pour "${query}". Vérifiez l'orthographe de votre recherche`;
+  const filter = existing && existing.querySelector("#filter");
+  const body = filter && filter.querySelector(
+    'div[data-w-tab="Tab 1"] div.search-result-body, div[data-w-tab="Tab 1"] div.search-result_body'
+  );
+  if (!body || isBlockedQuery(query)) {
     if (existing) existing.remove();
 
     const searchResults = document.createElement("div");
@@ -554,26 +551,16 @@ async function inputEvent(input, e) {
     if (v1Main) placeUnderSearchForm(searchResults, input);
 
     // textContent, jamais innerHTML : la requête est du texte tapé, pas du HTML.
-    searchResults.textContent =
-      `Pas de résultats pour "${query}". Vérifiez l'orthographe de votre recherche`;
+    searchResults.textContent = message;
     document.body.appendChild(searchResults);
-
-    if (inputType !== "deleteContentBackward" && query.length > 3) {
-      scheduleQueryLog(query, false);
-    }
-    return true;
+    return;
   }
 
-  // We have results — arm telemetry BEFORE painting so a render error can't
-  // suppress the count; scheduleQueryLog only sets a timer (no network/DOM work),
-  // so this does not delay the first result.
-  if (inputType !== "deleteContentBackward" && query.length > 3) {
-    scheduleQueryLog(query, true);
-  }
-
-  handleSendResultsToGA(input.id, query, results.length);
-  displayResults(results, input, fromSuggest);
-  return true;
+  body.textContent = "";
+  const msg = document.createElement("div");
+  msg.textContent = activeFilter && !failed ? `Pas de résultats pour "${query}", dans ce module.` : message;
+  if (mainFieldFrame(input) || searchRowModel()) msg.style.padding = "12px";
+  body.appendChild(msg);
 }
 
 // Connexion au serveur de recherche ouverte dès que le champ est actif : la première
@@ -625,8 +612,13 @@ if (searchBar) searchBar.addEventListener("focus", async (e) => {
   if (!query || isPrefilled(input)) return;
 
   var seq = ++searchSeq;
-  const { results, fromSuggest } = await search(query, activeFilter);
+  const { results, fromSuggest, failed } = await search(query, activeFilter);
   if (seq !== searchSeq || input.value.trim() !== query) return;
+
+  if (!results.length && document.getElementById("search-results")) {
+    displayEmptyDropdown(input, query, failed);
+  }
+  if (failed) return;
 
   if (typeof searchBarMain !== "undefined" && searchBarMain) {
     handleSendResultsToGA("search-bar-focus", query, results.length);
@@ -898,7 +890,7 @@ async function search(query, filter, page) {
     return { results, fromSuggest: usingSuggestions, total };
   } catch (error) {
     console.error(error);
-    return { results: [], fromSuggest: false, total: 0 };
+    return { results: [], fromSuggest: false, total: 0, failed: true };
   }
 }
 
