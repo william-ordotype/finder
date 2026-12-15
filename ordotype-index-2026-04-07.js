@@ -588,22 +588,24 @@ function displayEmptyDropdown(input, query, failed) {
 // 1) une recherche vide, à l'adresse exacte des recherches : la connexion et l'autorisation
 //    CORS (preflight) sont prêtes avant la frappe. Une vraie requête et pas <link
 //    rel="preconnect"> : Safari ne réutilise pas la connexion ouverte par la balise ;
-// 2) les réponses des 26 lettres, en une fois, par la requête même de la frappe : l'ordre
-//    affiché est donc celui du serveur. Elles restent dans le navigateur, et la première
-//    lettre s'affiche sans réseau.
+// 2) les réponses des premières lettres, par la requête même de la frappe : l'ordre affiché
+//    est donc celui du serveur. Elles restent dans le navigateur, et la première lettre
+//    s'affiche sans réseau. Les plus tapées d'abord, par petits groupes : envoyées d'un coup
+//    (45 Ko), elles retardaient de 0,25 s en 4G lente la recherche tapée pendant l'envoi.
+//    Absentes (0,8 % des recherches) : k, z, j, q, x, y, w.
 // La recherche n'en dépend pas : un échec est ignoré, la frappe interroge le serveur.
-var FIRST_LETTERS = "abcdefghijklmnopqrstuvwxyz".split("");
+var FIRST_LETTERS = ["cdhpa", "msvet", "igolb", "rfnu"];
 var FIRST_LETTERS_KEY = "ot_first_letters";
 var FIRST_LETTERS_REFRESH = 6 * 60 * 60 * 1000;   // redemandées au focus après 6 h
 var FIRST_LETTERS_KEEP_HOURS = 7 * 24;            // jamais affichées au-delà
-var firstLetters = null;          // { filter, at, lists: { a: [fiches], ... } }
-var firstLettersLoading = null;   // filtre en cours de chargement
+var firstLetters = null;          // { filter, at, lists: { a: [fiches], ... }, loading }
 var lastServerContact = 0;
+var lastRequest = null;           // dernière demande envoyée (connexion ou recherche tapée)
 
 function openSearchConnection() {
   if (Date.now() - lastServerContact < 30000) return;
   lastServerContact = Date.now();
-  fetch(`${ES_URL}/_search`, {
+  lastRequest = fetch(`${ES_URL}/_search`, {
     method: "POST",
     headers: SEARCH_HEADERS,
     body: JSON.stringify({ size: 0, query: { match_none: {} } }),
@@ -616,32 +618,38 @@ async function loadFirstLetters() {
     var saved = getItemWithExpiration(FIRST_LETTERS_KEY);
     if (saved && saved.filter === filter && saved.lists) firstLetters = saved;
   }
-  if (firstLetters && firstLetters.filter === filter && Date.now() - firstLetters.at < FIRST_LETTERS_REFRESH) return;
-  if (firstLettersLoading === filter) return;
-  firstLettersLoading = filter;
+  var known = firstLetters && firstLetters.filter === filter ? firstLetters : null;
+  if (known && (known.loading || Date.now() - known.at < FIRST_LETTERS_REFRESH)) return;
+  // Servent dès l'arrivée de leur groupe ; at: 0 = à redemander tant que tout n'est pas là.
+  var mine = { filter: filter, at: 0, lists: known ? known.lists : {}, loading: true };
+  firstLetters = mine;
   try {
-    // responses.status : sans lui, filter_path retirerait les réponses vides de la liste et
-    // décalerait les lettres suivantes.
-    const response = await fetchJson(`${ES_URL}/_msearch?filter_path=responses.status,responses.hits.hits._source`, {
-      method: "POST",
-      headers: SEARCH_HEADERS,
-      priority: "low",   // une recherche tapée entre-temps passe devant
-      body: FIRST_LETTERS.map(function (letter) {
-        var body = buildSearchBody(letter, filter);
-        delete body.suggest;   // lettre sans fiche : la frappe interroge le serveur
-        return "{}\n" + JSON.stringify(body) + "\n";
-      }).join(""),
-    });
-    var lists = {};
-    response.data.responses.forEach(function (r, i) {
+    for (const group of FIRST_LETTERS) {
+      // Une recherche tapée entre-temps passe devant.
+      await Promise.resolve(lastRequest).catch(function () { /* traité par search() */ });
+      if (firstLetters !== mine) return;   // filtre changé : ce chargement s'arrête
+      // responses.status : sans lui, filter_path retirerait les réponses vides de la liste et
+      // décalerait les lettres suivantes.
+      const response = await fetchJson(`${ES_URL}/_msearch?filter_path=responses.status,responses.hits.hits._source`, {
+        method: "POST",
+        headers: SEARCH_HEADERS,
+        priority: "low",
+        body: group.split("").map(function (letter) {
+          var body = buildSearchBody(letter, filter);
+          delete body.suggest;   // lettre sans fiche : la frappe interroge le serveur
+          return "{}\n" + JSON.stringify(body) + "\n";
+        }).join(""),
+      });
       // Serveur saturé : rien n'est gardé, les lettres seront redemandées au prochain focus.
-      if (r.status !== 200) throw new Error("HTTP " + r.status);
-      lists[FIRST_LETTERS[i]] = ((r.hits && r.hits.hits) || []).map(toResult);
-    });
-    firstLetters = { filter: filter, at: Date.now(), lists: lists };
-    setItemWithExpiration(FIRST_LETTERS_KEY, firstLetters, FIRST_LETTERS_KEEP_HOURS);
+      var replies = response.data.responses;
+      if (replies.some(function (r) { return r.status !== 200; })) throw new Error("HTTP partiel");
+      replies.forEach(function (r, i) { mine.lists[group[i]] = ((r.hits && r.hits.hits) || []).map(toResult); });
+    }
+    if (firstLetters !== mine) return;
+    mine.at = Date.now();
+    setItemWithExpiration(FIRST_LETTERS_KEY, { filter: filter, at: mine.at, lists: mine.lists }, FIRST_LETTERS_KEEP_HOURS);
   } catch (e) { /* réseau ou stockage : la frappe interroge le serveur */ }
-  if (firstLettersLoading === filter) firstLettersLoading = null;
+  mine.loading = false;
 }
 
 // Fiches prêtes pour cette lettre et ce filtre, ou null.
@@ -961,11 +969,12 @@ async function search(query, filter, page) {
     if (ready) return { results: pinFirst(query, ready), fromSuggest: false, total: ready.length };
 
     lastServerContact = Date.now();
-    const response = await fetchJson(`${ES_URL}/_search`, {
+    lastRequest = fetchJson(`${ES_URL}/_search`, {
       method: "POST",
       headers: SEARCH_HEADERS,
       body: JSON.stringify(buildSearchBody(query, filter, page)),
     });
+    const response = await lastRequest;
 
     const hits = response.data.hits.hits;
     var suggest = response.data.suggest && response.data.suggest.med_suggest;
