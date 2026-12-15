@@ -583,20 +583,83 @@ function displayEmptyDropdown(input, query, failed) {
   body.appendChild(msg);
 }
 
-// Connexion au serveur de recherche ouverte dès que le champ est actif : la première
-// recherche n'attend plus son ouverture. Aucune requête n'est envoyée. La balise est
-// remise à chaque retour sur le champ : après une longue pause, la connexion se rouvre.
-var searchConnection = document.createElement("link");
-searchConnection.rel = "preconnect";
-searchConnection.href = ES_BASE_URL;
-searchConnection.crossOrigin = "anonymous";
+// ---------- Première lettre sans attente ----------
+// Dès que le champ est actif, deux demandes partent vers le serveur de recherche :
+// 1) une recherche vide, à l'adresse exacte des recherches : la connexion et l'autorisation
+//    CORS (preflight) sont prêtes avant la frappe. Une vraie requête et pas <link
+//    rel="preconnect"> : Safari ne réutilise pas la connexion ouverte par la balise ;
+// 2) les réponses des 26 lettres, en une fois, par la requête même de la frappe : l'ordre
+//    affiché est donc celui du serveur. Elles restent dans le navigateur, et la première
+//    lettre s'affiche sans réseau.
+// La recherche n'en dépend pas : un échec est ignoré, la frappe interroge le serveur.
+var FIRST_LETTERS = "abcdefghijklmnopqrstuvwxyz".split("");
+var FIRST_LETTERS_KEY = "ot_first_letters";
+var FIRST_LETTERS_REFRESH = 6 * 60 * 60 * 1000;   // redemandées au focus après 6 h
+var FIRST_LETTERS_KEEP_HOURS = 7 * 24;            // jamais affichées au-delà
+var firstLetters = null;          // { filter, at, lists: { a: [fiches], ... } }
+var firstLettersLoading = null;   // filtre en cours de chargement
+var lastServerContact = 0;
+
 function openSearchConnection() {
-  document.head.appendChild(searchConnection);
+  if (Date.now() - lastServerContact < 30000) return;
+  lastServerContact = Date.now();
+  fetch(`${ES_URL}/_search`, {
+    method: "POST",
+    headers: SEARCH_HEADERS,
+    body: JSON.stringify({ size: 0, query: { match_none: {} } }),
+  }).catch(function () { /* la frappe ouvrira la connexion */ });
+}
+
+async function loadFirstLetters() {
+  var filter = activeFilter || "";
+  if (!firstLetters || firstLetters.filter !== filter) {
+    var saved = getItemWithExpiration(FIRST_LETTERS_KEY);
+    if (saved && saved.filter === filter && saved.lists) firstLetters = saved;
+  }
+  if (firstLetters && firstLetters.filter === filter && Date.now() - firstLetters.at < FIRST_LETTERS_REFRESH) return;
+  if (firstLettersLoading === filter) return;
+  firstLettersLoading = filter;
+  try {
+    // responses.status : sans lui, filter_path retirerait les réponses vides de la liste et
+    // décalerait les lettres suivantes.
+    const response = await fetchJson(`${ES_URL}/_msearch?filter_path=responses.status,responses.hits.hits._source`, {
+      method: "POST",
+      headers: SEARCH_HEADERS,
+      priority: "low",   // une recherche tapée entre-temps passe devant
+      body: FIRST_LETTERS.map(function (letter) {
+        var body = buildSearchBody(letter, filter);
+        delete body.suggest;   // lettre sans fiche : la frappe interroge le serveur
+        return "{}\n" + JSON.stringify(body) + "\n";
+      }).join(""),
+    });
+    var lists = {};
+    response.data.responses.forEach(function (r, i) {
+      // Serveur saturé : rien n'est gardé, les lettres seront redemandées au prochain focus.
+      if (r.status !== 200) throw new Error("HTTP " + r.status);
+      lists[FIRST_LETTERS[i]] = ((r.hits && r.hits.hits) || []).map(toResult);
+    });
+    firstLetters = { filter: filter, at: Date.now(), lists: lists };
+    setItemWithExpiration(FIRST_LETTERS_KEY, firstLetters, FIRST_LETTERS_KEEP_HOURS);
+  } catch (e) { /* réseau ou stockage : la frappe interroge le serveur */ }
+  if (firstLettersLoading === filter) firstLettersLoading = null;
+}
+
+// Fiches prêtes pour cette lettre et ce filtre, ou null.
+function readyFirstLetter(query, filter) {
+  if (query.length !== 1 || !firstLetters || firstLetters.filter !== (filter || "")) return null;
+  var list = firstLetters.lists[query.toLowerCase()];
+  return list && list.length ? list.slice() : null;
+}
+
+function prepareSearch() {
+  openSearchConnection();
+  // /search-result affiche ses propres pages de résultats (20 fiches, total) : sans usage.
+  if (!window.location.pathname.includes("search-result")) loadFirstLetters();
 }
 if (searchBar) {
-  searchBar.addEventListener("focus", openSearchConnection);
+  searchBar.addEventListener("focus", prepareSearch);
   // Champ déjà actif avant l'arrivée de ce script.
-  if (document.activeElement === searchBar) openSearchConnection();
+  if (document.activeElement === searchBar) prepareSearch();
 }
 
 if (searchBar) searchBar.addEventListener("focus", async (e) => {
@@ -861,6 +924,32 @@ function foldForSearch(q) {
 }
 // ---- fin du corps de la requête ----
 
+function toResult(item) {
+  const src = item._source || {};
+  return {
+    Name: src.Name,
+    Slug: src.Slug,
+    Img: src.Logo_for_finder_URL,
+    wordingLogo: src.Wording_Logo,
+    filtres: src.Filtres,
+  };
+}
+
+// Pin the canonical fiche to #1 for known ambiguous short prefixes (see PINNED_FIRST).
+// Liste : la première fiche présente gagne (les autres ne sont pas regardées).
+function pinFirst(query, results) {
+  const pinned = PINNED_FIRST[normalizeForBlocklist(query)];
+  const pinSlugs = Array.isArray(pinned) ? pinned : (pinned ? [pinned] : []);
+  for (var p = 0; p < pinSlugs.length; p++) {
+    const pinIdx = results.findIndex((r) => r.Slug === pinSlugs[p]);
+    if (pinIdx >= 0) {
+      if (pinIdx > 0) results.unshift(results.splice(pinIdx, 1)[0]);
+      break;
+    }
+  }
+  return results;
+}
+
 async function search(query, filter, page) {
   try {
     // Block queries with no matching fiche (return empty instead of wrong fuzzy matches)
@@ -868,6 +957,10 @@ async function search(query, filter, page) {
       return { results: [], fromSuggest: false };
     }
 
+    const ready = page ? null : readyFirstLetter(query, filter);
+    if (ready) return { results: pinFirst(query, ready), fromSuggest: false, total: ready.length };
+
+    lastServerContact = Date.now();
     const response = await fetchJson(`${ES_URL}/_search`, {
       method: "POST",
       headers: SEARCH_HEADERS,
@@ -886,28 +979,7 @@ async function search(query, filter, page) {
     // réponse dépassée la redessinait).
     var total = (response.data.hits.total && response.data.hits.total.value) || 0;
 
-    const results = rawResults.map((item) => {
-      const src = item._source || {};
-      return {
-        Name: src.Name,
-        Slug: src.Slug,
-        Img: src.Logo_for_finder_URL,
-        wordingLogo: src.Wording_Logo,
-        filtres: src.Filtres,
-      };
-    });
-
-    // Pin the canonical fiche to #1 for known ambiguous short prefixes (see PINNED_FIRST).
-    // Liste : la première fiche présente gagne (les autres ne sont pas regardées).
-    const pinned = PINNED_FIRST[normalizeForBlocklist(query)];
-    const pinSlugs = Array.isArray(pinned) ? pinned : (pinned ? [pinned] : []);
-    for (var p = 0; p < pinSlugs.length; p++) {
-      const pinIdx = results.findIndex((r) => r.Slug === pinSlugs[p]);
-      if (pinIdx >= 0) {
-        if (pinIdx > 0) results.unshift(results.splice(pinIdx, 1)[0]);
-        break;
-      }
-    }
+    const results = pinFirst(query, rawResults.map(toResult));
 
     return { results, fromSuggest: usingSuggestions, total };
   } catch (error) {
