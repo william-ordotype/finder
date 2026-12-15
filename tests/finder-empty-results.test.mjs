@@ -10,8 +10,9 @@ const hit = { _source: { Name: 'Toux', Slug: 'toux' } };
 
 // Un menu déjà ouvert sur un préfixe, avec ses onglets et une fiche cliquable.
 // Seuls le DOM, le transport et la journalisation sont simulés.
-function finder() {
-  const calls = [], logs = [], onFocus = [], timers = [];
+// `storage` : stockage du navigateur, à passer d'un appel à l'autre pour simuler deux pages.
+function finder(storage = new Map()) {
+  const calls = [], logs = [], onFocus = [], timers = [], early = [], errors = [];
   const location = new URL('https://example.test/');
   const input = {
     id: 'search-bar-main', value: 'pe',
@@ -47,7 +48,25 @@ function finder() {
   const api = {
     setTimeout: fn => timers.push(fn),
     document: doc, window: { location, innerWidth: 1200, addEventListener() {}, matchMedia: () => ({ matches: true }) },
-    async fetch(_url, { body }) {
+    localStorage: {
+      getItem: key => storage.has(key) ? storage.get(key) : null,
+      setItem: (key, value) => storage.set(key, value),
+      removeItem: key => storage.delete(key),
+    },
+    console: { error: (...args) => errors.push(args), log() {} },
+    // Réponses des 26 lettres : une fiche par lettre, sauf « w » (aucune).
+    lettersReply: { ok: true, json: () => ({ responses: [...'abcdefghijklmnopqrstuvwxyz'].map(l =>
+      l === 'w' ? { status: 200 } :
+      { status: 200, hits: { hits: [{ _source: { Name: l, Slug: `fiche-${l}` } }, { _source: { Name: 'HTA', Slug: 'hta' } }] } }) }) },
+    async fetch(url, { body }) {
+      if (url.includes('/_msearch')) {
+        early.push('lettres');
+        // Comme Elastic : filter_path retire de la liste une réponse dont il ne reste rien.
+        assert.match(url, /filter_path=responses\.status,/);
+        assert.equal(body.split('\n').length, 26 * 2 + 1);
+        return api.lettersReply;
+      }
+      if (!JSON.parse(body).suggest) { early.push('connexion'); return { ok: true }; }
       calls.push(JSON.parse(body).suggest.med_suggest.prefix);
       return api.reply;
     },
@@ -60,7 +79,7 @@ function finder() {
     return api.inputEvent(input, { inputType: 'insertText' });
   }
   return {
-    type, location, calls, logs, input, api,
+    type, location, calls, logs, input, api, early, errors,
     get menu() { return menu; },
     get links() { return menu.querySelectorAll('a.search-result'); },
     get message() { return menu.querySelector('#filter') ? body.textContent : menu.textContent; },
@@ -163,12 +182,100 @@ test('à texte identique, la réponse du filtre est prioritaire sur une ancienne
   assert.deepEqual(f.calls, ['toux', 'toux']);
 });
 
-test('le focus sur un champ vide ne lance aucune recherche', async () => {
-  const f = finder();
+const settle = () => new Promise(resolve => setImmediate(resolve));
+async function focusEmpty(f) {
   f.input.value = '';
   await f.focus();
+  await settle();
+}
+const slugs = f => f.links.map(a => a.href.split('/').pop());
+
+test('le focus sur un champ vide ouvre la connexion et prépare les lettres, sans rien chercher ni afficher', async () => {
+  const f = finder();
+  f.close();
+  await focusEmpty(f);
   assert.deepEqual(f.calls, []);
-  assert.equal(f.api.document.head.children[0].rel, 'preconnect');
+  assert.deepEqual(f.early, ['connexion', 'lettres']);
+  assert.equal(f.menu, null);
+  await focusEmpty(f);
+  assert.deepEqual(f.early, ['connexion', 'lettres'], 'un deuxième focus ne redemande rien');
+});
+
+test('/search-result ouvre la connexion sans demander les lettres, qu’elle n’affiche pas', async () => {
+  const f = finder();
+  f.location.pathname = '/search-result';
+  await focusEmpty(f);
+  assert.deepEqual(f.early, ['connexion']);
+});
+
+test('la première lettre s’affiche sans réseau, fiche épinglée en tête, majuscule comprise', async () => {
+  const f = finder();
+  await focusEmpty(f);
+  await f.type('a');
+  assert.deepEqual(slugs(f), ['fiche-a', 'hta']);
+  await f.type('h');
+  assert.deepEqual(slugs(f), ['hta', 'fiche-h'], '« h » : fiche HTA épinglée');
+  await f.type('H');
+  assert.deepEqual(slugs(f), ['hta', 'fiche-h']);
+  assert.deepEqual(f.calls, []);
+  await f.type('hy', { hits: { hits: [hit] } });
+  assert.deepEqual(f.calls, ['hy']);
+});
+
+test('lettre sans fiche, accent ou autre filtre : le serveur est interrogé', async () => {
+  const f = finder();
+  await focusEmpty(f);
+  for (const q of ['w', 'é', '1']) await f.type(q, { hits: { hits: [hit] } });
+  assert.deepEqual(f.calls, ['w', 'e', '1']);
+  await f.type('y');
+  assert.deepEqual(slugs(f), ['fiche-y', 'hta'], 'les lettres après « w » ne sont pas décalées');
+  await f.api.clickEvent('rhumatologie');
+  assert.deepEqual(f.calls.slice(3), ['y']);
+});
+
+test('les lettres sont gardées d’une page à l’autre, redemandées après 6 h, oubliées après 7 jours', async () => {
+  const storage = new Map(), hours = 3600e3;
+  await focusEmpty(finder(storage));
+  const age = h => {
+    const item = JSON.parse(storage.get('ot_first_letters'));
+    item.value.at = Date.now() - h * hours;
+    item.expiration = item.value.at + 7 * 24 * hours;
+    storage.set('ot_first_letters', JSON.stringify(item));
+  };
+  const next = async () => {
+    const f = finder(storage);
+    f.api.lettersReply = new Promise(() => {});   // réponse jamais arrivée
+    await focusEmpty(f);
+    await f.type('a', { hits: { hits: [hit] } });
+    return [f.early.includes('lettres'), f.calls.length];
+  };
+  age(1);
+  assert.deepEqual(await next(), [false, 0]);
+  age(7);
+  assert.deepEqual(await next(), [true, 0], 'ancienne liste affichée pendant la mise à jour');
+  age(7 * 24 + 1);
+  assert.deepEqual(await next(), [true, 1]);
+});
+
+test('préparation en échec ou stockage refusé : la recherche marche, sans erreur signalée', async () => {
+  const offline = { get ok() { throw new TypeError('Failed to fetch'); } };
+  const partial = { ok: true, json: () => ({ responses: [{ status: 200, hits: { hits: [hit] } }, { status: 429 }] }) };
+  for (const reply of [{ ok: false, status: 503 }, offline, partial]) {
+    const storage = new Map(), f = finder(storage);
+    f.api.lettersReply = reply;
+    await focusEmpty(f);
+    await f.type('a', { hits: { hits: [hit] } });
+    assert.deepEqual(slugs(f), ['toux']);
+    assert.deepEqual(f.calls, ['a']);
+    assert.equal(storage.has('ot_first_letters'), false);
+    assert.deepEqual(f.errors, []);
+  }
+  const f = finder();
+  f.api.localStorage.setItem = () => { throw new Error('QuotaExceededError'); };
+  await focusEmpty(f);
+  await f.type('a');
+  assert.deepEqual(f.calls, [], 'les lettres servent quand même sur cette page');
+  assert.deepEqual(f.errors, []);
 });
 
 test('une réponse vide au milieu d’un mot n’affiche aucun message si la frappe continue', async () => {
