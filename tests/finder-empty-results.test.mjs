@@ -2,7 +2,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { runInNewContext } from 'node:vm';
+import { runInContext, runInNewContext } from 'node:vm';
 
 const source = readFileSync(new URL('../ordotype-index-2026-04-07.js', import.meta.url), 'utf8');
 const empty = { hits: { hits: [] } };
@@ -54,20 +54,22 @@ function finder(storage = new Map()) {
       removeItem: key => storage.delete(key),
     },
     console: { error: (...args) => errors.push(args), log() {} },
-    // Réponses des 26 lettres : une fiche par lettre, sauf « w » (aucune).
-    lettersReply: { ok: true, json: () => ({ responses: [...'abcdefghijklmnopqrstuvwxyz'].map(l =>
-      l === 'w' ? { status: 200 } :
-      { status: 200, hits: { hits: [{ _source: { Name: l, Slug: `fiche-${l}` } }, { _source: { Name: 'HTA', Slug: 'hta' } }] } }) }) },
+    // Réponses d'un groupe de lettres : une fiche par lettre, sauf « f » (aucune).
+    lettersReply: group => ({ ok: true, json: () => ({ responses: [...group].map(l =>
+      l === 'f' ? { status: 200 } :
+      { status: 200, hits: { hits: [{ _source: { Name: l, Slug: `fiche-${l}` } }, { _source: { Name: 'HTA', Slug: 'hta' } }] } }) }) }),
     async fetch(url, { body }) {
       if (url.includes('/_msearch')) {
-        early.push('lettres');
+        const group = body.trim().split('\n').filter((_, i) => i % 2).map(line => /"query":"(.)"/.exec(line)[1]).join('');
+        early.push(group);
         // Comme Elastic : filter_path retire de la liste une réponse dont il ne reste rien.
         assert.match(url, /filter_path=responses\.status,/);
-        assert.equal(body.split('\n').length, 26 * 2 + 1);
-        return api.lettersReply;
+        assert.equal(body.split('\n').length, group.length * 2 + 1);
+        return api.lettersReply(group);
       }
       if (!JSON.parse(body).suggest) { early.push('connexion'); return { ok: true }; }
       calls.push(JSON.parse(body).suggest.med_suggest.prefix);
+      early.push('frappe');
       return api.reply;
     },
   };
@@ -195,10 +197,10 @@ test('le focus sur un champ vide ouvre la connexion et prépare les lettres, san
   f.close();
   await focusEmpty(f);
   assert.deepEqual(f.calls, []);
-  assert.deepEqual(f.early, ['connexion', 'lettres']);
+  assert.deepEqual(f.early, ['connexion', 'cdhpa', 'msvet', 'igolb', 'rfnu']);
   assert.equal(f.menu, null);
   await focusEmpty(f);
-  assert.deepEqual(f.early, ['connexion', 'lettres'], 'un deuxième focus ne redemande rien');
+  assert.equal(f.early.length, 5, 'un deuxième focus ne redemande rien');
 });
 
 test('/search-result ouvre la connexion sans demander les lettres, qu’elle n’affiche pas', async () => {
@@ -222,15 +224,80 @@ test('la première lettre s’affiche sans réseau, fiche épinglée en tête, m
   assert.deepEqual(f.calls, ['hy']);
 });
 
-test('lettre sans fiche, accent ou autre filtre : le serveur est interrogé', async () => {
+test('lettre sans fiche, lettre rare, accent ou autre filtre : le serveur est interrogé', async () => {
   const f = finder();
   await focusEmpty(f);
-  for (const q of ['w', 'é', '1']) await f.type(q, { hits: { hits: [hit] } });
-  assert.deepEqual(f.calls, ['w', 'e', '1']);
-  await f.type('y');
-  assert.deepEqual(slugs(f), ['fiche-y', 'hta'], 'les lettres après « w » ne sont pas décalées');
+  for (const q of ['f', 'w', 'é', '1']) await f.type(q, { hits: { hits: [hit] } });
+  assert.deepEqual(f.calls, ['f', 'w', 'e', '1']);
+  await f.type('n');
+  assert.deepEqual(slugs(f), ['fiche-n', 'hta'], 'les lettres après « f » ne sont pas décalées');
   await f.api.clickEvent('rhumatologie');
-  assert.deepEqual(f.calls.slice(3), ['y']);
+  assert.deepEqual(f.calls.slice(4), ['n']);
+});
+
+test('une recherche tapée pendant la préparation passe devant les groupes suivants', async () => {
+  const f = finder();
+  let first, typed;
+  const reply = f.api.lettersReply;
+  f.api.lettersReply = group => group === 'cdhpa' ? new Promise(done => { first = () => done(reply(group)); }) : reply(group);
+  const focus = focusEmpty(f);
+  await new Promise(setImmediate);
+  assert.deepEqual(f.early, ['connexion', 'cdhpa']);
+  f.input.value = 'm';
+  f.api.reply = new Promise(done => { typed = () => done({ ok: true, json: () => ({ hits: { hits: [hit] } }) }); });
+  const typing = f.api.inputEvent(f.input, { inputType: 'insertText' });
+  first();
+  await new Promise(setImmediate);
+  assert.deepEqual(f.early, ['connexion', 'cdhpa', 'frappe'], 'rien d’autre ne part avant la réponse');
+  typed();
+  await Promise.all([typing, focus]);
+  await new Promise(setImmediate);
+  assert.deepEqual(f.early.slice(3), ['msvet', 'igolb', 'rfnu']);
+  assert.deepEqual(slugs(f), ['toux']);
+  await f.type('c');
+  assert.deepEqual(slugs(f), ['fiche-c', 'hta']);
+});
+
+test('changer de filtre pendant la préparation ne mélange pas les fiches des deux filtres', async () => {
+  const storage = new Map(), f = finder(storage);
+  let first;
+  const reply = f.api.lettersReply;
+  f.api.lettersReply = group => new Promise(done => { first = () => done(reply(group)); });
+  focusEmpty(f);
+  await new Promise(setImmediate);
+  const old = first;
+  f.api.lettersReply = group => ({ ok: true, json: () => ({ responses: [...group].map(() => ({ status: 200, hits: { hits: [{ _source: { Name: 'R', Slug: 'rhumato' } }] } })) }) });
+  runInContext("activeFilter = 'rhumatologie'", f.api);
+  await focusEmpty(f);
+  old();
+  await new Promise(setImmediate);
+  assert.equal(JSON.parse(storage.get('ot_first_letters')).value.filter, 'rhumatologie');
+  assert.equal(f.early.filter(x => x === 'msvet').length, 1, 'l’ancien chargement s’arrête');
+  await f.type('c');
+  assert.deepEqual(slugs(f), ['rhumato']);
+});
+
+test('changer de filtre puis revenir n’enregistre jamais une liste incomplète', async () => {
+  const storage = new Map(), f = finder(storage), waiting = [];
+  const reply = f.api.lettersReply;
+  f.api.lettersReply = group => new Promise(done => waiting.push(() => done(reply(group))));
+  focusEmpty(f);
+  await settle();
+  runInContext("activeFilter = 'rhumatologie'", f.api);
+  focusEmpty(f);
+  await settle();
+  runInContext("activeFilter = ''", f.api);
+  focusEmpty(f);
+  await settle();
+  assert.equal(waiting.length, 3);
+  for (let i = 0; i < 6; i++) {
+    for (const go of waiting.splice(0)) go();
+    await settle();
+    const saved = storage.get('ot_first_letters');
+    if (saved) assert.equal(Object.keys(JSON.parse(saved).value.lists).length, 19);
+  }
+  assert.equal(JSON.parse(storage.get('ot_first_letters')).value.filter, '');
+  assert.equal(f.early.filter(x => x === 'rfnu').length, 1, 'un seul chargement va au bout');
 });
 
 test('les lettres sont gardées d’une page à l’autre, redemandées après 6 h, oubliées après 7 jours', async () => {
@@ -244,10 +311,10 @@ test('les lettres sont gardées d’une page à l’autre, redemandées après 6
   };
   const next = async () => {
     const f = finder(storage);
-    f.api.lettersReply = new Promise(() => {});   // réponse jamais arrivée
+    f.api.lettersReply = () => new Promise(() => {});   // réponse jamais arrivée
     await focusEmpty(f);
     await f.type('a', { hits: { hits: [hit] } });
-    return [f.early.includes('lettres'), f.calls.length];
+    return [f.early.includes('cdhpa'), f.calls.length];
   };
   age(1);
   assert.deepEqual(await next(), [false, 0]);
@@ -262,11 +329,11 @@ test('préparation en échec ou stockage refusé : la recherche marche, sans err
   const partial = { ok: true, json: () => ({ responses: [{ status: 200, hits: { hits: [hit] } }, { status: 429 }] }) };
   for (const reply of [{ ok: false, status: 503 }, offline, partial]) {
     const storage = new Map(), f = finder(storage);
-    f.api.lettersReply = reply;
+    f.api.lettersReply = () => reply;
     await focusEmpty(f);
-    await f.type('a', { hits: { hits: [hit] } });
+    await f.type('c', { hits: { hits: [hit] } });
     assert.deepEqual(slugs(f), ['toux']);
-    assert.deepEqual(f.calls, ['a']);
+    assert.deepEqual(f.calls, ['c']);
     assert.equal(storage.has('ot_first_letters'), false);
     assert.deepEqual(f.errors, []);
   }
