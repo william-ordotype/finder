@@ -581,6 +581,22 @@ async function inputEvent(input, e) {
   return true;
 }
 
+// Connexion au serveur de recherche ouverte dès que le champ est actif : la première
+// recherche n'attend plus son ouverture. Aucune requête n'est envoyée. La balise est
+// remise à chaque retour sur le champ : après une longue pause, la connexion se rouvre.
+var searchConnection = document.createElement("link");
+searchConnection.rel = "preconnect";
+searchConnection.href = ES_BASE_URL;
+searchConnection.crossOrigin = "anonymous";
+function openSearchConnection() {
+  document.head.appendChild(searchConnection);
+}
+if (searchBar) {
+  searchBar.addEventListener("focus", openSearchConnection);
+  // Champ déjà actif avant l'arrivée de ce script.
+  if (document.activeElement === searchBar) openSearchConnection();
+}
+
 if (searchBar) searchBar.addEventListener("focus", async (e) => {
   const isMobile = window.innerWidth < 767;
 
