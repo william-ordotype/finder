@@ -536,7 +536,7 @@ function scheduleEmptyDropdown(input, query, failed, seq) {
 var FAILURE_STEPS = [
   "Rechargez la page.",
   "Si vous avez un bloqueur de publicité, désactivez-le pour ordotype.fr.",
-  "Essayez un autre réseau, par exemple la 4G de votre téléphone.",
+  "Essayez sur un autre appareil, par exemple votre téléphone en 4G.",
 ];
 var lastFailure = "";   // dernière erreur de search(), pour l'e-mail
 
