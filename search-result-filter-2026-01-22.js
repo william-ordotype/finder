@@ -281,7 +281,7 @@ async function displayAll(){
     // Liste en direct : une frappe ou un changement de page plus récent a déjà relancé
     // la recherche, cette réponse est dépassée.
     if (seq !== displaySeq) return;
-    const { results = [], fromSuggest = false, total = 0 } = searchResult || {};
+    const { results = [], fromSuggest = false, total = 0, failed = false } = searchResult || {};
     var shownQuery = query;
 
     // Page au-delà de la dernière (lien ou favori de l'ancienne pagination, qui
@@ -296,6 +296,15 @@ async function displayAll(){
     currentFocus = -1;
     // Suggestions (fromSuggest) : total vaut 0, le message « 0 résultats trouvés » reste seul.
     setResultsTitle(resultList, results.length && !fromSuggest ? total : 0, shownQuery);
+
+    // Recherche en échec, à distinguer de « aucun résultat ».
+    if (failed) {
+      const notice = failureNotice();
+      notice.style.padding = "8px 16px";
+      resultList.appendChild(notice);
+      clearAllPagination();
+      return;
+    }
 
     // Aucun résultat et aucune suggestion
     if (results.length === 0) {
