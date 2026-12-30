@@ -53,6 +53,7 @@ function finder(storage = new Map()) {
       setItem: (key, value) => storage.set(key, value),
       removeItem: key => storage.delete(key),
     },
+    navigator: { userAgent: 'Navigateur de test' },
     console: { error: (...args) => errors.push(args), log() {} },
     // Réponses d'un groupe de lettres : une fiche par lettre, sauf « f » (aucune).
     lettersReply: group => ({ ok: true, json: () => ({ responses: [...group].map(l =>
@@ -151,6 +152,32 @@ test('une panne retire les anciens liens sans compter une recherche sans résult
   assert.match(f.message, /indisponible/i);
   assert.deepEqual(f.logs, []);
   assert.deepEqual(f.calls, ['pemphigus']);
+});
+
+test('une panne propose des solutions et un e-mail prêt, sans le texte recherché', async () => {
+  const f = finder();
+  f.input.value = 'pemphigus';
+  f.api.reply = { ok: false, status: 401, statusText: '' };
+  await f.api.inputEvent(f.input, {});
+  f.pause();
+  assert.match(f.message, /Rechargez la page/);
+  assert.match(f.message, /bloqueur de publicité/);
+  assert.doesNotMatch(f.message, /orthographe/);
+  const found = [];
+  (function walk(node) { if (node.href) found.push(node.href); (node.children || []).forEach(walk); })(f.api.failureNotice());
+  assert.equal(found[0], '/pathologies');
+  const mail = decodeURIComponent(found[1]);
+  assert.match(mail, /^mailto:support@ordotype\.fr\?subject=/);
+  assert.match(mail, /Erreur : HTTP 401\r\n/);
+  assert.doesNotMatch(mail, /pemphigus/);
+});
+
+test('sans panne, le message sur l’orthographe ne change pas', async () => {
+  const f = finder();
+  await f.type('pemphigus');
+  f.pause();
+  assert.match(f.message, /Pas de résultats pour "pemphigus"/);
+  assert.doesNotMatch(f.message, /bloqueur/);
 });
 
 test('la liste reste visible pendant la frappe et accepte une nouvelle recherche après le message', async () => {

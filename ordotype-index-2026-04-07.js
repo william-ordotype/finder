@@ -527,14 +527,64 @@ function scheduleEmptyDropdown(input, query, failed, seq) {
   setTimeout(show, EMPTY_MESSAGE_DELAY);
 }
 
+// Message d'une recherche en échec, dans la liste et sur /search-result. Classes du style guide.
+var FAILURE_STEPS = [
+  "Rechargez la page.",
+  "Si vous avez un bloqueur de publicité, désactivez-le pour ordotype.fr.",
+  "Essayez un autre réseau, par exemple la 4G de votre téléphone.",
+];
+var lastFailure = "";   // dernière erreur de search(), pour l'e-mail
+
+function failureMailto() {
+  // Jamais le texte recherché.
+  var body = [
+    "Bonjour,",
+    "",
+    "La recherche ne fonctionne pas sur Ordotype.",
+    "",
+    "Où êtes-vous (cabinet, hôpital, domicile) ? ",
+    "Avez-vous un bloqueur de publicité ? ",
+    "",
+    "Informations pour nous aider :",
+    "Erreur : " + (lastFailure || "inconnue"),
+    "Page : " + window.location.pathname,
+    "Date : " + new Date().toLocaleString("fr-FR"),
+    "Navigateur : " + navigator.userAgent,
+  ].join("\r\n");
+  return "mailto:support@ordotype.fr?subject=" + encodeURIComponent("Recherche indisponible sur Ordotype") +
+    "&body=" + encodeURIComponent(body);
+}
+
+function failureNotice() {
+  var add = function (parent, tag, className, text) {
+    var el = document.createElement(tag);
+    if (className) el.className = className;
+    if (text) el.textContent = text;
+    parent.appendChild(el);
+    return el;
+  };
+  var addLink = function (href, text) {
+    var row = add(notice, "div");
+    row.style.marginTop = "12px";
+    add(row, "a", "text-style-link text-size-small", text).href = href;
+  };
+  var notice = document.createElement("div");
+  notice.setAttribute("data-search-failed", "");
+  add(notice, "div", "text-size-regular text-weight-semibold", "La recherche est indisponible");
+  var steps = add(notice, "ol", "text-color-base-600 text-size-regular");
+  steps.style.cssText = "margin: 8px 0 0; padding-left: 20px;";
+  FAILURE_STEPS.forEach(function (step) { add(steps, "li", "", step); });
+  addLink("/pathologies", "Parcourir toutes les pathologies");
+  addLink(failureMailto(), "Le problème persiste ? Écrivez-nous à support@ordotype.fr");
+  return notice;
+}
+
 // Seule la réponse à jour remplace les fiches du préfixe. Garder les onglets
 // permet de changer de module, sans laisser de lien sélectionnable avec Entrée.
 function displayEmptyDropdown(input, query, failed) {
   currentFocus = -1;
   const existing = document.getElementById("search-results");
-  const message = failed
-    ? "Recherche indisponible. Réessayez dans un instant."
-    : `Pas de résultats pour "${query}". Vérifiez l'orthographe de votre recherche`;
+  const message = `Pas de résultats pour "${query}". Vérifiez l'orthographe de votre recherche`;
   const filter = existing && existing.querySelector("#filter");
   const body = filter && filter.querySelector(
     'div[data-w-tab="Tab 1"] div.search-result-body, div[data-w-tab="Tab 1"] div.search-result_body'
@@ -571,14 +621,16 @@ function displayEmptyDropdown(input, query, failed) {
     if (v1Main) placeUnderSearchForm(searchResults, input);
 
     // textContent, jamais innerHTML : la requête est du texte tapé, pas du HTML.
-    searchResults.textContent = message;
+    if (failed) searchResults.appendChild(failureNotice());
+    else searchResults.textContent = message;
     document.body.appendChild(searchResults);
     return;
   }
 
   body.textContent = "";
   const msg = document.createElement("div");
-  msg.textContent = activeFilter && !failed ? `Pas de résultats pour "${query}", dans ce module.` : message;
+  if (failed) msg.appendChild(failureNotice());
+  else msg.textContent = activeFilter ? `Pas de résultats pour "${query}", dans ce module.` : message;
   if (mainFieldFrame(input) || searchRowModel()) msg.style.padding = "12px";
   body.appendChild(msg);
 }
@@ -993,6 +1045,7 @@ async function search(query, filter, page) {
     return { results, fromSuggest: usingSuggestions, total };
   } catch (error) {
     console.error(error);
+    lastFailure = String((error && error.message) || error).trim();
     return { results: [], fromSuggest: false, total: 0, failed: true };
   }
 }
